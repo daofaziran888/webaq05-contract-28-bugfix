@@ -2,6 +2,7 @@ import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
 import { domainFor } from '@/domain'
+import { reconcileExpiryDisputes } from '@/domain/expiry-reconcile'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
@@ -76,6 +77,15 @@ export function runAction(key: string, id: number, action: string): ActionResult
   const next = [...rows]
   next[index] = updated
   saveRows(key, next)
+  // 到期提醒的核准状态变化（尤其是同一到期日的续约更正）必须立即与争议台对账，
+  // 否则争议列表仍会按旧的不续约结论展示并放行失效材料。
+  if (key === 'expiry') {
+    try {
+      reconcileExpiryDisputes()
+    } catch {
+      // 对账失败不应回滚本次状态动作；台面上的对账按钮可重试。
+    }
+  }
   return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
 }
 

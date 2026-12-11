@@ -25,6 +25,7 @@
 
 import { listRows, saveRows } from '@/data/local-store'
 import type { EntryRow } from '@/data/types'
+import { classifyRenewalIntent, groupExpiryCycles, reconcileExpiryDisputes } from './expiry-reconcile'
 
 // ────────────────────────────────────────────────────────
 // 跨模块数据流核心类型
@@ -653,9 +654,23 @@ export function expiryTriggersDispute(expiryId: number): {
   }
 
   const intent = String(expiry['续约意向'] ?? '')
-  const isNegative = NEGATIVE_RENEWAL_INTENTS.some((ni) =>
-    intent.includes(ni),
+
+  // 同一「文档编号 + 到期日期」周期内，若该核准已被更晚的续约更正取代，
+  // 则旧的不续约结论失效，不得再触发/重复生成争议材料。
+  const cycle = groupExpiryCycles(expiryRows).find(
+    (item) => item.cycleKey === `${String(expiry['文档编号'] ?? '').trim()}::${String(expiry['到期日期'] ?? '').trim()}`,
   )
+  if (cycle && cycle.superseded.some((row) => Number(row.id) === Number(expiry.id))) {
+    reconcileExpiryDisputes()
+    return {
+      triggered: false,
+      renewal_intent: intent,
+      message: `到期提醒 #${expiryId} 的「${intent}」核准已被同一到期日（${cycle.dueDate}）的续约更正 #${cycle.effective?.id ?? ''} 取代，不续约材料已失效，不能再触发争议`,
+    }
+  }
+
+  const isNegative = classifyRenewalIntent(intent) === 'negative' ||
+    NEGATIVE_RENEWAL_INTENTS.some((ni) => intent.includes(ni))
 
   if (!isNegative) {
     return {
@@ -666,6 +681,18 @@ export function expiryTriggersDispute(expiryId: number): {
   }
 
   const disputeRows = listRows('dispute')
+  const marker = `expiry2dispute-${expiryId}`
+  // 幂等：同一提醒重复触发（工作台重复办理）时复用已生成的争议，不重复建单。
+  const existing = disputeRows.find((d) => String(d['争议标识'] ?? '') === marker)
+  if (existing) {
+    return {
+      triggered: true,
+      disputeId: Number(existing.id),
+      renewal_intent: intent,
+      message: `到期提醒 #${expiryId} 已生成争议记录 #${existing.id}（${marker}），无需重复触发`,
+    }
+  }
+
   const newId = Math.max(0, ...disputeRows.map((d) => Number(d.id) || 0)) + 1
   const docId = String(expiry['文档编号'] ?? '')
   const dispute: EntryRow = {
@@ -676,7 +703,7 @@ export function expiryTriggersDispute(expiryId: number): {
     文档编号: docId,
     争议条款: `合同到期争议-${docId}`,
     当前状态: `续约意向为「${intent}」，启动争议程序`,
-    争议标识: `expiry2dispute-${expiryId}`,
+    争议标识: marker,
     经手律师: String(expiry['经手律师'] ?? ''),
     登记日期: new Date().toISOString().slice(0, 10),
     备注: `到期提醒#${expiryId}续约意向否定，自动触发争议`,

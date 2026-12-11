@@ -4,6 +4,14 @@
       <div>
         <h2>{{ meta.name }}</h2>
         <p class="page-desc">{{ meta.desc }}</p>
+        <RouterLink
+          v-if="meta.key === 'expiry' || meta.key === 'dispute'"
+          class="renewal-desk-entry"
+          data-testid="goto-renewal-desk"
+          to="/renewal-desk"
+        >
+          续约更正接续台：同一到期日更正对账、旧通知实件找回与两条办结路线 →
+        </RouterLink>
       </div>
       <div class="page-actions">
         <button class="btn primary" data-testid="open-create" type="button" @click="openCreate">
@@ -55,7 +63,7 @@
             <span>文档编号</span>
             <input v-model="cmDocId" data-testid="cm-doc-id" placeholder="输入文档编号检索数据流" />
           </label>
-          <button class="btn" data-testid="cm-doc-query" type="button" @click="refreshCrossModule">查询数据流</button>
+          <button class="btn" data-testid="cm-doc-query" type="button" @click="queryCrossModule">查询数据流</button>
         </div>
         <div v-if="cmSnapshot" class="cm-flows-list">
           <div v-for="flow in cmSnapshot.flows" :key="flow.id" class="cm-flow-item" :class="{ inactive: flow.status === 'inactive' }">
@@ -278,6 +286,7 @@ import {
   type CrossModuleSnapshot,
   type CrossModuleEvent,
 } from '@/domain/cross-module'
+import { pickExpiryForDisputeTrigger, reconcileExpiryDisputes } from '@/domain/expiry-reconcile'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -336,6 +345,12 @@ function toggleCrossModule() {
   }
 }
 
+function queryCrossModule() {
+  cmMessage.value = ''
+  cmMessageType.value = 'success'
+  refreshCrossModule()
+}
+
 function refreshCrossModule() {
   if (!cmDocId.value.trim()) {
     cmMessage.value = '请输入文档编号'
@@ -344,7 +359,6 @@ function refreshCrossModule() {
   }
   try {
     cmSnapshot.value = buildCrossModuleSnapshot(cmDocId.value.trim())
-    cmMessage.value = ''
   } catch (e) {
     cmMessage.value = e instanceof Error ? e.message : '数据流查询失败'
     cmMessageType.value = 'error'
@@ -434,27 +448,38 @@ function triggerExpiryDispute() {
     cmMessageType.value = 'error'
     return
   }
+  const docId = cmDocId.value.trim()
   const expiryRows = listRows('expiry').filter(
-    (e) => String(e['文档编号'] ?? '') === cmDocId.value.trim()
+    (e) => String(e['文档编号'] ?? '') === docId
   )
   if (expiryRows.length === 0) {
     cmMessage.value = '没有到期提醒记录'
     cmMessageType.value = 'error'
     return
   }
-  const approved = expiryRows.find((e) => e.status === '已核准')
-  if (!approved) {
-    cmMessage.value = '没有已核准的到期提醒'
-    cmMessageType.value = 'error'
+  // 先按「文档编号 + 到期日期」周期对账：同一到期日的续约更正会取代旧不续约核准，
+  // 争议台只跟随当前有效周期，避免把已失效的不续约材料再次送审。
+  const report = reconcileExpiryDisputes()
+  const picked = pickExpiryForDisputeTrigger(docId)
+  if (!picked) {
+    const corrected = report.cycles.some(
+      (cycle) => cycle.docId === docId && cycle.intentClass === 'positive',
+    )
+    cmMessage.value = corrected
+      ? '该合同各到期周期的当前有效结论均为续约更正，旧不续约核准已对账撤回，无需再触发不续约争议'
+      : '没有当前有效的否定（不续约）到期提醒可触发争议'
+    cmMessageType.value = 'success'
+    refreshCrossModule()
+    cmLog.value = getCrossModuleLog()
     return
   }
-  const result = expiryTriggersDispute(Number(approved.id))
+  const result = expiryTriggersDispute(Number(picked.expiry.id))
   logCrossModuleEvent({
     source_module: 'expiry',
     target_module: 'dispute',
     flow_type: 'trigger',
-    description: `到期提醒触发争议, triggered=${result.triggered}`,
-    payload: { expiryId: approved.id, intent: result.renewal_intent },
+    description: `到期提醒触发争议, cycle=${picked.cycle.cycleKey}, triggered=${result.triggered}`,
+    payload: { expiryId: picked.expiry.id, cycleKey: picked.cycle.cycleKey, intent: result.renewal_intent },
     success: result.triggered,
   })
   cmMessage.value = result.message
@@ -658,4 +683,5 @@ onMounted(reload)
 
 .filter-item span { display: block; font-size: 12px; color: var(--muted); }
 .filter-item input { padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; }
+.renewal-desk-entry { display: inline-block; margin-top: 6px; font-size: 13px; font-weight: 600; }
 </style>
